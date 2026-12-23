@@ -1,0 +1,15 @@
+[theme]
+base = "light"
+primaryColor = "#00766A"
+backgroundColor = "#FFFFFF"
+secondaryBackgroundColor = "#F2F6F6"
+textColor = "#142F3B"
+baseRadius = "0.55rem"
+showWidgetBorder = true
+chartCategoricalColors = ["#00766A", "#5261AF", "#D88138", "#3677AB", "#AE5A77"]
+
+[browser]
+gatherUsageStats = false
+
+[server]
+maxUploadSize = 10
