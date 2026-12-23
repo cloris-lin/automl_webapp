@@ -1,5 +1,7 @@
 # AutoML · Prediction graph
 
+I rebuilt [Youssef Chafiqui’s original Streamlit AutoML app](https://github.com/cloris-lin/automl_webapp/blob/a328560151d8cc4d111b3d802262be1bc3fbfa03/main.py) and added an interactive prediction graph.
+
 **Which cases did the model miss, and what would it cost to catch them?**
 
 Train tabular models, trace a prediction back to its inputs and test a different decision threshold on the same rows. Streamlit renders the interactive graph and chat. DuckDB computes group rates, threshold curves and evidence paths in memory. The included demo runs without an API key.
@@ -27,7 +29,7 @@ For XGBoost and CatBoost, install `requirements-boost.txt` in the environment th
 
 ## Try one investigation
 
-The app opens on **Graph** with a seeded synthetic inspection dataset. A random forest scored 120 held-out parts. Of those, 31 needed a second inspection.
+The app opens on **Graph** with a synthetic inspection dataset and a fixed split (seed 42). A random forest scored 120 held-out parts. Of those, 31 needed a second inspection.
 
 1. Ask **Which group has the highest rate?** At the initial 50% threshold, the model missed 3 of 10 aluminum parts that needed review. The denominator is the 10 positives among 42 aluminum parts.
 2. Click **Aluminum** and then **#582**, or type **第 582 筆呢？** The part needed review. The model assigned 40.8% to that class and let it pass.
@@ -40,6 +42,46 @@ The app opens on **Graph** with a seeded synthetic inspection dataset. A random 
 | 30% | 1 | 15 | 45 |
 
 Lowering the threshold caught five additional cases at the cost of eight additional false alarms. The workload rose by 13 inspections. These results describe the bundled example only. The appropriate threshold depends on the costs of missed cases and unnecessary reviews.
+
+### Sensitivity to the split
+
+Across **30 stratified 80/20 splits** of the same synthetic dataset, lowering the threshold from 50% to 30% reduced median misses from **6 to 3** and raised median false alarms from **4 to 10**. All 30 splits showed this trade-off. The default split above shows a larger drop in misses.
+
+<details>
+<summary>Reproduce the 30 splits</summary>
+
+Run the following Python code from the repository root after installing the core dependencies. Only the split seed changes (0–29). Each split fits a fresh 120-tree random forest with seed 42, then evaluates both thresholds on the same 120 held-out rows. The medians are computed separately at each threshold. These holdouts overlap, so the result measures sensitivity to the split on this dataset.
+
+```python
+from statistics import median
+
+from sklearn.model_selection import train_test_split
+
+from automl.data import example
+from automl.models import Plan, pipeline
+
+data = example("Classification")
+X, y = data.drop(columns="inspection"), data["inspection"]
+plan = Plan("Classification", ("Random forest",), "inspection")
+counts = {0.50: [], 0.30: []}
+
+for seed in range(30):
+    X_fit, X_test, y_fit, y_test = train_test_split(
+        X, y, test_size=120, stratify=y, random_state=seed
+    )
+    model = pipeline("Random forest", plan, X_fit, y_fit).fit(X_fit, y_fit)
+    positive = y_test.to_numpy() == "Review"
+    scores = model.predict_proba(X_test)[:, list(model.classes_).index("Review")]
+    for cutoff, rows in counts.items():
+        flagged = scores >= cutoff
+        rows.append((int((positive & ~flagged).sum()), int((~positive & flagged).sum())))
+
+for cutoff, rows in counts.items():
+    misses, alarms = zip(*rows, strict=True)
+    print(f"{cutoff:.0%}   misses {median(misses):g}   false alarms {median(alarms):g}")
+```
+
+</details>
 
 ![Inspection view with per-material miss rates, the threshold trade-off and the scored rows at 50%](screenshots/inspection.png)
 
@@ -116,8 +158,8 @@ ruff format --check .
 python -m pytest -q
 ```
 
-Tests compare SQL aggregates against raw predictions, trace row IDs, verify holdout isolation and exercise Streamlit callbacks, Parquet round trips and exports. The Ollama integration uses a mocked HTTP service in tests.
+Tests compare SQL aggregates against raw predictions, trace row IDs, verify holdout isolation and exercise Streamlit callbacks, Parquet round trips and exports. The optional Ollama integration has been tested only with a mock HTTP service.
 
 ## Project history and licensing
 
-The [original interface](https://github.com/cloris-lin/automl_webapp/blob/51b592c080b3a14e137112920f49bea7fa4e11cb/main.py) credits Youssef CHAFIQUI. This revision adds the modular training pipeline, synthetic example, graph exploration, DuckDB diagnostics and tests. Screenshots above were captured from this revision. The earlier repository snapshot did not include a license. No new license is asserted for the original contributors’ work.
+The [original source](https://github.com/cloris-lin/automl_webapp/blob/a328560151d8cc4d111b3d802262be1bc3fbfa03/main.py) credits Youssef Chafiqui. This revision adds the modular training pipeline, synthetic example, graph exploration, DuckDB diagnostics and tests. All screenshots in this release show the rebuilt app. The original repository snapshot did not include a license. No new license is asserted for the original contributors’ work.
