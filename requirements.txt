@@ -1,5 +1,7 @@
 streamlit>=1.69,<1.70
 pandas>=2.2.3,<3
+duckdb>=2.0.1,<2.1
+pyarrow>=20,<27
 scikit-learn>=1.7.2,<1.9
 imbalanced-learn>=0.14.1,<0.15
 numpy>=1.26.4,<2.5
