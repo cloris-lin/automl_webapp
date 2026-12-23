@@ -82,3 +82,51 @@ def describe(frame):
             "Missing (%)": (100 * frame.isna().mean()).round(2).values,
         }
     )
+
+
+def read_parquet(raw: bytes) -> pd.DataFrame:
+    """Read a flat, single-file Parquet upload without accepting paths or URLs."""
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    if len(raw) > 10 * 1024**2:
+        raise ValueError("Use a Parquet file up to 10 MiB.")
+    try:
+        source = pq.ParquetFile(
+            pa.BufferReader(raw),
+            thrift_string_size_limit=2**20,
+            thrift_container_size_limit=200_000,
+        )
+        meta = source.metadata
+        schema = source.schema_arrow
+        if not 0 < meta.num_rows <= MAX_ROWS or not 0 < len(schema) <= MAX_COLUMNS:
+            raise ValueError("Use 1–50,000 rows and 1–150 columns.")
+        if len(set(schema.names)) != len(schema) or not all(n.strip() for n in schema.names):
+            raise ValueError("Use unique, nonempty column names.")
+        if (
+            sum(meta.row_group(i).total_byte_size for i in range(meta.num_row_groups))
+            > 64 * 1024**2
+        ):
+            raise ValueError("Use a smaller Parquet file (64 MiB maximum uncompressed).")
+        supported = (
+            pa.types.is_integer,
+            pa.types.is_floating,
+            pa.types.is_boolean,
+            pa.types.is_string,
+            pa.types.is_large_string,
+            pa.types.is_null,
+        )
+        if any(not any(check(f.type) for check in supported) for f in schema):
+            raise ValueError("Use flat numeric, boolean or string columns in Parquet.")
+        table = source.read(use_threads=False).replace_schema_metadata(None)
+        if table.nbytes > 64 * 1024**2:
+            raise ValueError("Use a smaller Parquet file.")
+        frame = table.to_pandas(ignore_metadata=True)
+    except (pa.ArrowException, OSError, OverflowError) as exc:
+        raise ValueError("Choose a valid, self-contained Parquet file.") from exc
+    if np.isinf(frame.select_dtypes(include="number").to_numpy(dtype=float)).any():
+        raise ValueError("Replace infinite numbers with nulls or finite values.")
+    # Align Arrow nulls with CSV missing values before scikit-learn imputation.
+    for name in frame.select_dtypes(include="object"):
+        frame[name] = frame[name].where(frame[name].notna(), np.nan)
+    return frame

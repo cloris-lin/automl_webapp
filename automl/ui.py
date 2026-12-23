@@ -11,8 +11,11 @@ from platform import python_version
 import streamlit as st
 
 from . import charts
-from .data import TARGETS, clean, describe, example, read_csv
+from .analysis import output_rows, parquet_bytes
+from .data import TARGETS, clean, describe, example, read_csv, read_parquet
 from .experiment import PRIMARY, export_model, run
+from .graph_ui import _reset_graph, graph_view
+from .inspect_ui import inspect_models
 from .models import BOOSTERS, SAMPLERS, SEED, Plan, available
 
 LABELS = {
@@ -28,16 +31,18 @@ DESCRIPTIONS = {
 
 
 def source(task):
-    choice = st.selectbox("Dataset", ["Machining sample", "Upload CSV"], key="source")
+    choice = st.selectbox("Dataset", ["Machining sample", "Upload CSV or Parquet"], key="source")
     if choice == "Machining sample":
         return example(task), None, "sample"
-    upload = st.file_uploader("UTF-8 CSV", type=["csv"], key="csv")
+    upload = st.file_uploader("UTF-8 CSV or Parquet", type=["csv", "parquet"], key="csv")
     if upload is None:
         st.session_state.pop("active", None)
-        st.info("Select a CSV file with headers to begin.")
+        st.info("Choose a CSV or Parquet file to begin.")
         st.stop()
     raw = upload.getvalue()
-    return read_csv(raw), upload.name, sha256(raw).hexdigest()
+    is_parquet = upload.name.lower().endswith(".parquet")
+    loader = read_parquet if is_parquet else read_csv
+    return loader(raw), upload.name, sha256(raw).hexdigest()
 
 
 def parameters(task, names):
@@ -73,7 +78,7 @@ def configure():
     st.html('<div class="am-logo"><div class="am-symbol"><i></i><i></i><i></i></div>AutoML</div>')
     task = st.selectbox("Task", list(TARGETS), key="task")
     raw, filename, digest = source(task)
-    with st.expander("Clean data"):
+    with st.expander("Clean data", expanded=st.session_state.get("stage") == 1):
         cleaning = dict(
             drop=tuple(st.multiselect("Exclude columns", raw.columns, key=f"drop_{digest}_{task}")),
             missing=st.selectbox("Missing values", ["Impute", "Drop rows", "Drop columns"]),
@@ -107,14 +112,18 @@ def configure():
         and cleaning["missing"] == "Impute"
         and plan == Plan(task, defaults, TARGETS[task])
     )
-    return frame, filename, digest, cleaning, plan, clicked, initial
+    return raw, frame, filename, digest, cleaning, plan, clicked, initial
 
 
 def heading(frame, filename, plan):
     name = filename or LABELS[plan.task]
-    description = DESCRIPTIONS[plan.task] if not filename else "Compare models on your CSV."
+    description = DESCRIPTIONS[plan.task] if not filename else "Compare models on your data."
     target = f" · Target: {escape(plan.target)}" if plan.target else ""
-    group = "Uploaded CSV" if filename else "Synthetic sample"
+    group = (
+        ("Parquet" if filename.lower().endswith(".parquet") else "CSV")
+        if filename
+        else "Synthetic sample"
+    )
     st.html(
         f'<div class="am-kicker"><b></b>{plan.task} &nbsp;/&nbsp; {group}</div>'
         f'<div class="am-head" role="heading" aria-level="1">{escape(name)}</div>'
@@ -143,6 +152,8 @@ def summary(report, scores):
 def manifest(report, plan, cleaning, digest, name):
     packages = {}
     for library in [
+        "duckdb",
+        "pyarrow",
         "numpy",
         "pandas",
         "scipy",
@@ -239,14 +250,156 @@ def results(report, plan, cleaning, digest):
         charts.diagnostic(report.task, item.detail)
 
 
+def change_stage(stage):
+    st.session_state.stage = stage
+
+
+def pipeline_navigation(raw, frame, plan, report):
+    ready = report is not None and bool(report.results)
+    n_features = len(frame.columns) - int(plan.target is not None)
+    stages = [
+        ("Source", f"{len(raw):,} rows"),
+        ("Prepare", f"{n_features} features"),
+        ("Train", f"{len(report.results)} models" if ready else "Ready to fit"),
+        ("Graph", "Ask the data" if ready else "Needs a fit"),
+        ("Inspect", f"DuckDB · {report.n_test or report.n_train:,} rows" if ready else "DuckDB"),
+        ("Export", "Model + Parquet" if ready else "Needs a fit"),
+    ]
+    current = st.session_state.get("stage", 3 if ready else 0)
+    if current > 2 and not ready:
+        current = 2
+    with st.container(key="pipeline"):
+        columns = st.columns(6, wrap=False)
+        for i, (label, status) in enumerate(stages):
+            columns[i].button(
+                f"**{i + 1:02}  {label}**  \n{status}",
+                key=f"stage_{i}",
+                width="stretch",
+                type="primary" if current == i else "secondary",
+                disabled=i > 2 and not ready,
+                on_click=change_stage,
+                args=(i,),
+            )
+    return current
+
+
+def source_view(raw, filename):
+    charts.title(
+        "Source data", "Use Dataset in the sidebar to switch between the sample, CSV and Parquet."
+    )
+    st.dataframe(raw, hide_index=True, height=300)
+    if filename is None:
+        a, b = st.columns(2)
+        a.download_button(
+            "Download sample CSV",
+            raw.to_csv(index=False),
+            "sample.csv",
+            "text/csv",
+            on_click="ignore",
+        )
+        b.download_button(
+            "Download sample Parquet",
+            parquet_bytes(raw),
+            "sample.parquet",
+            "application/vnd.apache.parquet",
+            on_click="ignore",
+        )
+    charts.title("Column summary")
+    st.dataframe(describe(raw), hide_index=True)
+    numbers = raw.select_dtypes(include="number")
+    if not numbers.empty:
+        charts.title("Numeric statistics")
+        st.dataframe(numbers.describe().T)
+
+
+def preparation(raw, frame, plan):
+    charts.title(
+        "Preparation preview",
+        f"{len(raw) - len(frame):,} rows removed · {len(raw.columns) - len(frame.columns)} columns removed · "
+        f"{frame.isna().sum().sum():,} missing cells before fitting",
+    )
+    st.caption(
+        "Use Clean data in the sidebar. Imputation, scaling, encoding and PCA are fitted after the split."
+    )
+    preview, plots = st.tabs(["Cleaned rows", "Explore"], key="preparation_tab", on_change="rerun")
+    if preview.open:
+        with preview:
+            st.dataframe(frame, hide_index=True, height=300)
+            steps = [
+                "Median imputation and scaling for numeric inputs",
+                "Mode imputation and one-hot encoding for categories",
+            ]
+            if plan.components:
+                steps.append(f"PCA to {plan.components} components")
+            if plan.sampler != "None":
+                steps.append(plan.sampler + " on training rows")
+            charts.title("At fit time")
+            for step in steps:
+                st.write("• " + step)
+    if plots.open:
+        with plots:
+            charts.explore(frame)
+
+
+def export_view(report, features, plan, cleaning, digest):
+    charts.title(
+        "Export a run",
+        "The pipeline retains its fitted decision rule. Inspection sliders only change the preview.",
+    )
+    ranking = report.ranking().index
+    last = st.session_state.get("scenario")
+    name = st.selectbox(
+        "Fitted model",
+        ranking,
+        index=int(ranking.get_loc(last.name)) if last else 0,
+        key="export_model",
+    )
+    item = report.results[name]
+    slug = name.lower().replace(" ", "_")
+    rows = output_rows(features, item)
+    if name == "Hierarchical":
+        st.info("Hierarchical clustering provides fitted assignments only.")
+    a, b, c = st.columns(3)
+    a.download_button(
+        "Fitted pipeline",
+        export_model(item.fitted),
+        f"{slug}.joblib",
+        "application/octet-stream",
+        width="stretch",
+        on_click="ignore",
+    )
+    b.download_button(
+        "Scored rows",
+        parquet_bytes(rows),
+        f"{slug}.parquet",
+        "application/vnd.apache.parquet",
+        width="stretch",
+        on_click="ignore",
+    )
+    c.download_button(
+        "Run settings",
+        manifest(report, plan, cleaning, digest, name),
+        "run.json",
+        "application/json",
+        width="stretch",
+        on_click="ignore",
+    )
+    st.caption(
+        "Scored rows include raw input features. Treat this file as private if the source is sensitive."
+    )
+    st.dataframe(rows, hide_index=True, height=340)
+    with st.expander("Input columns and package versions"):
+        st.json(json.loads(manifest(report, plan, cleaning, digest, name)))
+
+
 def render():
     st.set_page_config(
-        page_title="AutoML · Model comparison", page_icon=":material/analytics:", layout="wide"
+        page_title="AutoML · Prediction graph", page_icon=":material/analytics:", layout="wide"
     )
     st.html(Path(__file__).with_name("style.css"))
     with st.sidebar:
         try:
-            frame, filename, digest, cleaning, plan, clicked, initial = configure()
+            raw, frame, filename, digest, cleaning, plan, clicked, initial = configure()
         except ValueError as exc:
             st.session_state.pop("active", None)
             st.error(str(exc))
@@ -256,6 +409,9 @@ def render():
     if st.session_state.get("active") != signature:
         st.session_state.pop("report", None)
         st.session_state.active = signature
+        _reset_graph()
+        if "stage" not in st.session_state and filename is not None:
+            change_stage(0)
         st.session_state.pop("failure", None)
     if clicked or (
         initial and "report" not in st.session_state and "failure" not in st.session_state
@@ -267,35 +423,26 @@ def render():
                 st.session_state.report = run(frame, plan)
         except ValueError as exc:
             st.session_state.failure = str(exc)
-    compare, data, graphs = st.tabs(["Results", "Data summary", "Explore"])
-    with compare:
+    if clicked:
+        _reset_graph()
+        change_stage(3 if st.session_state.get("report") and st.session_state.report.results else 2)
+    report = st.session_state.get("report")
+    current = pipeline_navigation(raw, frame, plan, report)
+    if current == 0:
+        source_view(raw, filename)
+    elif current == 1:
+        preparation(raw, frame, plan)
+    elif current == 2:
         if "failure" in st.session_state:
             st.error(st.session_state.failure)
-        elif "report" in st.session_state:
-            results(st.session_state.report, plan, cleaning, digest)
+        elif report is not None:
+            results(report, plan, cleaning, digest)
         else:
             st.info("Choose Run comparison in the sidebar to fit these settings.")
             st.dataframe(frame.head(10), hide_index=True)
-    with data:
-        charts.title(
-            "Cleaned data",
-            f"{frame.duplicated().sum():,} duplicate rows · "
-            f"{frame.isna().sum().sum():,} missing cells before imputation",
-        )
-        st.dataframe(frame, hide_index=True, height=300)
-        if filename is None:
-            st.download_button(
-                "Download sample CSV",
-                frame.to_csv(index=False),
-                "sample.csv",
-                "text/csv",
-                on_click="ignore",
-            )
-        charts.title("Column summary")
-        st.dataframe(describe(frame), hide_index=True)
-        numbers = frame.select_dtypes(include="number")
-        if not numbers.empty:
-            charts.title("Numeric statistics")
-            st.dataframe(numbers.describe().T)
-    with graphs:
-        charts.explore(frame)
+    elif current == 3:
+        graph_view(frame[list(report.features)], report)
+    elif current == 4:
+        inspect_models(frame[list(report.features)], report)
+    else:
+        export_view(report, frame[list(report.features)], plan, cleaning, digest)

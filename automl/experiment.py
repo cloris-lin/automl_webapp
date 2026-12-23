@@ -30,6 +30,8 @@ class Result:
     fitted: Pipeline
     scores: dict[str, float]
     detail: pd.DataFrame
+    outcomes: pd.DataFrame
+    probabilities: pd.DataFrame | None = None
 
 
 @dataclass
@@ -126,7 +128,13 @@ def evaluate(fitted, test_x, test_y, task):
             "R²": r2_score(test_y, predicted) if test_y.nunique() > 1 else np.nan,
         }
         detail = pd.DataFrame({"Observed": test_y, "Predicted": predicted})
-    return Result(fitted, scores, detail)
+    outcomes = pd.DataFrame({"Actual": test_y, "Prediction": predicted}, index=test_x.index)
+    proba = None
+    if task == "Classification" and len(labels) == 2 and hasattr(fitted, "predict_proba"):
+        proba = pd.DataFrame(
+            fitted.predict_proba(test_x), index=test_x.index, columns=fitted.classes_
+        )
+    return Result(fitted, scores, detail, outcomes, proba)
 
 
 def cluster(fitted, frame):
@@ -142,10 +150,11 @@ def cluster(fitted, frame):
         sampled = labels
     score = silhouette_score(coordinates, sampled)
     detail = pd.DataFrame({"Clean row": np.arange(1, len(frame) + 1), "Cluster": labels})
-    return Result(fitted, {"Silhouette": score}, detail)
+    return Result(fitted, {"Silhouette": score}, detail, detail[["Cluster"]])
 
 
 def run(frame: pd.DataFrame, plan: Plan) -> Run:
+    frame = frame.reset_index(drop=True)
     train_x, test_x, train_y, test_y = split(frame, plan)
     if train_x.isna().all().any():
         raise ValueError("A feature is empty in the training data. Remove it or change the split.")
